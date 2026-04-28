@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 import RPi.GPIO as GPIO
 import time
+import threading
 from picamera2 import Picamera2
 
 # --- Camera / detection ---
@@ -12,20 +13,17 @@ HSV_LOWER = np.array([0, 120, 100])
 HSV_UPPER = np.array([15, 255, 255])
 MIN_AREA = 500
 
-# --- Stepper motor (NEMA 17 + A4988) ---
+# --- Stepper motor ---
 STEP_PIN   = 20
 DIR_PIN    = 21
-ENABLE_PIN = 16              # active LOW: LOW = enabled, HIGH = disabled
+ENABLE_PIN = 16
 
-# Motor mechanics
-MICROSTEPS = 16
-STEPS_PER_REV = 200 * MICROSTEPS         # 3200 microsteps per rev
-DEG_PER_STEP  = 360.0 / STEPS_PER_REV    # 0.1125° per microstep
+MICROSTEPS    = 16
+STEPS_PER_REV = 200 * MICROSTEPS
+DEG_PER_STEP  = 360.0 / STEPS_PER_REV
 
-# Step pulse timing
 STEP_PULSE_WIDTH = 0.001
 
-# Software-tracked position
 STEPPER_MIN_DEG = -90.0
 STEPPER_MAX_DEG = 90.0
 STEPPER_START   = 0.0
@@ -44,48 +42,81 @@ GPIO.setwarnings(False)
 GPIO.setmode(GPIO.BCM)
 GPIO.setup(STEP_PIN,   GPIO.OUT, initial=GPIO.LOW)
 GPIO.setup(DIR_PIN,    GPIO.OUT, initial=GPIO.LOW)
-GPIO.setup(ENABLE_PIN, GPIO.OUT, initial=GPIO.HIGH)   # start DISABLED
+GPIO.setup(ENABLE_PIN, GPIO.OUT, initial=GPIO.HIGH)
 
-current_angle = STEPPER_START
-
-
-def step_pulse():
-    GPIO.output(STEP_PIN, GPIO.HIGH)
-    time.sleep(STEP_PULSE_WIDTH)
-    GPIO.output(STEP_PIN, GPIO.LOW)
-    time.sleep(STEP_PULSE_WIDTH)
+# --- Stepper worker thread state ---
+target_angle  = STEPPER_START   # where we want to be (set by main thread)
+current_angle = STEPPER_START   # where we actually are (updated by worker)
+target_lock = threading.Lock()
+shutdown    = threading.Event()
+new_target  = threading.Event()
 
 
-def move_stepper(target_angle):
+def stepper_worker():
+    """
+    Background thread. Continuously checks if we need to step toward the target,
+    and steps one microstep at a time. The driver is enabled only while moving.
+    """
     global current_angle
+    driver_enabled = False
 
-    target_angle = max(STEPPER_MIN_DEG, min(STEPPER_MAX_DEG, target_angle))
-    delta_deg = target_angle - current_angle
+    while not shutdown.is_set():
+        with target_lock:
+            tgt = target_angle
+            cur = current_angle
 
-    if abs(delta_deg) < DEG_PER_STEP:
-        return
+        diff = tgt - cur
 
-    # Set direction
-    if delta_deg > 0:
-        GPIO.output(DIR_PIN, DIR_POSITIVE)
-    else:
-        GPIO.output(DIR_PIN, DIR_NEGATIVE)
-    time.sleep(0.0005)
+        if abs(diff) < DEG_PER_STEP:
+            # At target - disable driver if it was running, then sleep waiting
+            if driver_enabled:
+                GPIO.output(ENABLE_PIN, GPIO.HIGH)
+                driver_enabled = False
+            new_target.wait(timeout=0.1)
+            new_target.clear()
+            continue
 
-    # ENABLE the driver before stepping
-    GPIO.output(ENABLE_PIN, GPIO.LOW)
-    time.sleep(0.001)  # let driver wake up
+        # Need to move. Enable driver if not already.
+        if not driver_enabled:
+            GPIO.output(ENABLE_PIN, GPIO.LOW)
+            time.sleep(0.001)
+            driver_enabled = True
 
-    n_steps = int(round(abs(delta_deg) / DEG_PER_STEP))
-    for _ in range(n_steps):
-        step_pulse()
+        # Set direction based on sign of diff
+        if diff > 0:
+            GPIO.output(DIR_PIN, DIR_POSITIVE)
+            step_dir = 1
+        else:
+            GPIO.output(DIR_PIN, DIR_NEGATIVE)
+            step_dir = -1
+        # No need for big DIR settle here - we set it once per direction change
+        # (it gets re-set every loop iteration but the value rarely actually changes)
 
-    # DISABLE the driver after stepping
+        # Take one microstep
+        GPIO.output(STEP_PIN, GPIO.HIGH)
+        time.sleep(STEP_PULSE_WIDTH)
+        GPIO.output(STEP_PIN, GPIO.LOW)
+        time.sleep(STEP_PULSE_WIDTH)
+
+        with target_lock:
+            current_angle += step_dir * DEG_PER_STEP
+
+    # On shutdown
     GPIO.output(ENABLE_PIN, GPIO.HIGH)
 
-    actual_delta = n_steps * DEG_PER_STEP * (1 if delta_deg > 0 else -1)
-    current_angle += actual_delta
 
+def request_move(new_target_angle):
+    """Main-thread function: tell the worker to head to a new angle."""
+    global target_angle
+    new_target_angle = max(STEPPER_MIN_DEG, min(STEPPER_MAX_DEG, new_target_angle))
+    with target_lock:
+        target_angle = new_target_angle
+    new_target.set()
+
+
+# Launch the stepper worker
+worker = threading.Thread(target=stepper_worker, daemon=True)
+worker.start()
 
 # --- Camera ---
 picam2 = Picamera2()
@@ -127,15 +158,21 @@ try:
         if AUTO_MODE and error_x is not None and abs(error_x) > DEADBAND_PX:
             delta = -KP * error_x
             delta = max(-MAX_STEP_DEG, min(MAX_STEP_DEG, delta))
-            move_stepper(current_angle + delta)
+            with target_lock:
+                next_target = target_angle + delta
+            request_move(next_target)
+
+        # Snapshot current angle for display
+        with target_lock:
+            display_angle = current_angle
 
         cv2.line(bgr, (FRAME_W // 2, 0), (FRAME_W // 2, FRAME_H), (255, 255, 255), 1)
         mode_label = "AUTO" if AUTO_MODE else "MANUAL"
         mode_color = (0, 255, 0) if AUTO_MODE else (0, 165, 255)
         cv2.putText(bgr, f"MODE: {mode_label}", (10, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, mode_color, 2)
-        status = f"err={error_x:+d}px angle={current_angle:+.1f}deg" if error_x is not None \
-                 else f"no target angle={current_angle:+.1f}deg"
+        status = f"err={error_x:+d}px angle={display_angle:+.1f}deg" if error_x is not None \
+                 else f"no target angle={display_angle:+.1f}deg"
         cv2.putText(bgr, status, (10, 60),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
 
@@ -148,17 +185,24 @@ try:
             AUTO_MODE = not AUTO_MODE
             print(f"Switched to {'AUTO' if AUTO_MODE else 'MANUAL'} mode")
         elif key == ord('c'):
-            move_stepper(STEPPER_START)
+            request_move(STEPPER_START)
         elif not AUTO_MODE:
             if key == ord('a') or key == 81:
-                move_stepper(current_angle + MANUAL_STEP_DEG)
+                with target_lock:
+                    next_target = target_angle + MANUAL_STEP_DEG
+                request_move(next_target)
             elif key == ord('d') or key == 83:
-                move_stepper(current_angle - MANUAL_STEP_DEG)
+                with target_lock:
+                    next_target = target_angle - MANUAL_STEP_DEG
+                request_move(next_target)
 
 finally:
+    shutdown.set()
+    new_target.set()      # wake the worker so it can see shutdown
+    worker.join(timeout=1)
     picam2.stop()
     cv2.destroyAllWindows()
-    GPIO.output(ENABLE_PIN, GPIO.HIGH)   # disable driver first
+    GPIO.output(ENABLE_PIN, GPIO.HIGH)
     GPIO.output(STEP_PIN, GPIO.LOW)
     GPIO.output(DIR_PIN,  GPIO.LOW)
     print("Driver disabled, pins held LOW. Motor silent.")
