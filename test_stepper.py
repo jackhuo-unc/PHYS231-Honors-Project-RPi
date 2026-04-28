@@ -33,8 +33,7 @@ try:
     time.sleep(1)
     print("Done.")
 finally:
-    # Force pins to known LOW state before releasing them
     GPIO.output(STEP_PIN, GPIO.LOW)
     GPIO.output(DIR_PIN, GPIO.LOW)
-    time.sleep(0.1)
-    GPIO.cleanup()
+    # Note: deliberately NOT calling GPIO.cleanup() - it leaves pins floating
+    print("Pins held LOW. Motor should be silent.")
