@@ -32,10 +32,17 @@ DIR_POSITIVE = GPIO.LOW
 DIR_NEGATIVE = GPIO.HIGH
 
 # --- Control ---
-KP = 0.05
-DEADBAND_PX = 15
+KP = 0.04
+KI = 0.00          
+KD = 0.03        
+DEADBAND_PX = 20
 MAX_STEP_DEG = 10.0
 MANUAL_STEP_DEG = 5.0
+
+# --- PID state ---
+prev_error = 0.0
+integral = 0.0
+prev_time = time.monotonic()
 
 # --- Setup ---
 GPIO.setwarnings(False)
@@ -154,13 +161,46 @@ try:
 
                 cv2.rectangle(bgr, (x, y), (x + w, y + h), (0, 255, 0), 2)
                 cv2.circle(bgr, (cx, cy), 5, (0, 0, 255), -1)
+        
+        now = time.monotonic()
+        dt = now - prev_time
+        prev_time = now
 
         if AUTO_MODE and error_x is not None and abs(error_x) > DEADBAND_PX:
-            delta = -KP * error_x
+            # P term
+            p_term = KP * error_x
+            
+#             with target_lock:
+#                 motor_at_rest = abs(target_angle - current_angle) < DEG_PER_STEP
+
+            # I term (with anti-windup clamp)
+#             if motor_at_rest:
+            integral += error_x * dt
+            integral = max(-200, min(200, integral))   # clamp to prevent windup
+            i_term = KI * integral
+
+            # D term - rate of change of error
+            if dt > 0:
+                derivative = (error_x - prev_error) / dt
+            else:
+                derivative = 0.0
+            d_term = KD * derivative
+
+            # Combined output
+            delta = -(p_term + i_term + d_term)
             delta = max(-MAX_STEP_DEG, min(MAX_STEP_DEG, delta))
+
             with target_lock:
                 next_target = target_angle + delta
             request_move(next_target)
+
+            prev_error = error_x
+        else:
+            # No target / inside deadband - reset derivative state
+            # so we don't get a huge spike when the target reappears
+            prev_error = error_x if error_x is not None else 0.0
+            # Slowly bleed off the integral term too
+            integral *= 0.9
 
         # Snapshot current angle for display
         with target_lock:
