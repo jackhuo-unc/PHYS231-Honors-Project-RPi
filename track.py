@@ -26,6 +26,8 @@ SERVO_MIN = -90.0
 SERVO_MAX = 90.0
 SERVO_START = 0.0
 
+SERVO_UPDATE_INTERVAL = 1.0   # seconds between servo commands
+
 # --- Control ---
 KP = 0.05
 DEADBAND_PX = 30
@@ -45,6 +47,7 @@ pwm = GPIO.PWM(SERVO_PIN, SERVO_FREQ)
 pwm.start(0)              # start with 0% duty (no signal = silent)
 
 current_angle = SERVO_START
+last_command_time = 0.0
 stop_timer = None
 pwm_lock = threading.Lock()
 
@@ -65,9 +68,13 @@ def stop_pwm():
 def move_servo(target_angle):
     """
     Pulse the servo just long enough to move, then go silent.
-    This is the key to no-jitter operation: don't continuously drive the servo.
+    Rate-limited so the 5V rail has time to recover between movements.
     """
-    global current_angle, stop_timer
+    global current_angle, stop_timer, last_command_time
+
+    now = time.monotonic()
+    if now - last_command_time < SERVO_UPDATE_INTERVAL:
+        return  # too soon since last move - skip
 
     target_angle = max(SERVO_MIN, min(SERVO_MAX, target_angle))
     if abs(target_angle - current_angle) < 0.5:
@@ -77,13 +84,12 @@ def move_servo(target_angle):
     with pwm_lock:
         pwm.ChangeDutyCycle(duty)
     current_angle = target_angle
+    last_command_time = now
 
-    # Cancel any previously scheduled stop, schedule a new one
     if stop_timer is not None:
         stop_timer.cancel()
     stop_timer = threading.Timer(PULSE_HOLD_TIME, stop_pwm)
     stop_timer.start()
-
 
 # --- Initial centering ---
 move_servo(SERVO_START)
