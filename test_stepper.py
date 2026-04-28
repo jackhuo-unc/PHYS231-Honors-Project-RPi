@@ -1,25 +1,23 @@
 #!/usr/bin/env python3
 """
-Stepper motor sanity test.
-Spins the motor 200 steps (one full revolution at full-step mode) one direction,
-pauses, then spins back. If you see smooth rotation, wiring is good.
+Stepper motor sanity test - slower, with proper pin shutdown.
 """
 import RPi.GPIO as GPIO
 import time
 
 STEP_PIN = 20
 DIR_PIN = 21
-STEPS_PER_REV = 200    # NEMA 17 standard
-STEP_DELAY = 0.005     # seconds between step pulses (slower = more torque, less skip)
+STEPS_PER_REV = 200
+STEP_DELAY = 0.010      # was 0.005 - now 10ms per step (100 Hz, slower & more reliable)
 
 GPIO.setwarnings(False)
 GPIO.setmode(GPIO.BCM)
-GPIO.setup(STEP_PIN, GPIO.OUT)
-GPIO.setup(DIR_PIN, GPIO.OUT)
+GPIO.setup(STEP_PIN, GPIO.OUT, initial=GPIO.LOW)
+GPIO.setup(DIR_PIN, GPIO.OUT, initial=GPIO.LOW)
 
 def step(n, direction):
     GPIO.output(DIR_PIN, direction)
-    time.sleep(0.001)  # let DIR settle before stepping
+    time.sleep(0.001)
     for _ in range(n):
         GPIO.output(STEP_PIN, GPIO.HIGH)
         time.sleep(STEP_DELAY / 2)
@@ -35,4 +33,8 @@ try:
     time.sleep(1)
     print("Done.")
 finally:
+    # Force pins to known LOW state before releasing them
+    GPIO.output(STEP_PIN, GPIO.LOW)
+    GPIO.output(DIR_PIN, GPIO.LOW)
+    time.sleep(0.1)
     GPIO.cleanup()
