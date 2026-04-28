@@ -18,8 +18,9 @@ DIR_PIN    = 21
 ENABLE_PIN = 16              # active LOW: LOW = enabled, HIGH = disabled
 
 # Motor mechanics
-STEPS_PER_REV = 200
-DEG_PER_STEP  = 360.0 / STEPS_PER_REV
+MICROSTEPS = 16
+STEPS_PER_REV = 200 * MICROSTEPS         # 3200 microsteps per rev
+DEG_PER_STEP  = 360.0 / STEPS_PER_REV    # 0.1125° per microstep
 
 # Step pulse timing
 STEP_PULSE_WIDTH = 0.001
@@ -34,9 +35,9 @@ DIR_NEGATIVE = GPIO.HIGH
 
 # --- Control ---
 KP = 0.05
-DEADBAND_PX = 20
-MAX_STEP_DEG = 2.0
-MANUAL_STEP_DEG = 2.0
+DEADBAND_PX = 15
+MAX_STEP_DEG = 10.0
+MANUAL_STEP_DEG = 5.0
 
 # --- Setup ---
 GPIO.setwarnings(False)
@@ -150,9 +151,9 @@ try:
             move_stepper(STEPPER_START)
         elif not AUTO_MODE:
             if key == ord('a') or key == 81:
-                move_stepper(current_angle - MANUAL_STEP_DEG)
-            elif key == ord('d') or key == 83:
                 move_stepper(current_angle + MANUAL_STEP_DEG)
+            elif key == ord('d') or key == 83:
+                move_stepper(current_angle - MANUAL_STEP_DEG)
 
 finally:
     picam2.stop()
