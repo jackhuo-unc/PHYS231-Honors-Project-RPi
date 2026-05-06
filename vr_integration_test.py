@@ -186,6 +186,10 @@ prev_time = time.monotonic()
 
 # --- VR state ---
 vr_yaw_zero = None  # captured the first time VR mode is entered
+vr_yaw_filtered = None
+VR_FILTER_ALPHA = 0.3        # 0=infinite smoothing, 1=no smoothing
+VR_UPDATE_INTERVAL = 0.1     # seconds - update motor target at most 10 Hz
+last_vr_motor_update = 0.0
 
 print("Tracker running.")
 print("  q = quit | m = cycle modes (MANUAL > AUTO > VR)")
@@ -245,8 +249,20 @@ try:
             if vr_age < 1.0:  # only act on fresh data
                 if vr_yaw_zero is None:
                     vr_yaw_zero = vr_yaw  # capture initial yaw as the "zero" reference
-                desired_angle = -(vr_yaw - vr_yaw_zero)  # negate if direction is flipped
+                    vr_yaw_filtered = vr_yaw
+                    
+                # Low-pass filter the yaw to smooth out jitter
+                vr_yaw_filtered = (VR_FILTER_ALPHA * vr_yaw + (1 - VR_FILTER_ALPHA) * vr_yaw_filtered)
+                
+                desired_angle = -(vr_yaw_filtered - vr_yaw_zero)  # negate if direction is flipped
                 desired_angle = max(STEPPER_MIN_DEG, min(STEPPER_MAX_DEG, desired_angle))
+                
+                if now - last_vr_motor_update >= VR_UPDATE_INTERVAL:
+                    with target_lock:
+                        current_target = target_angle
+                    if abs(desired_angle - current_target) > 0.2:  # tiny threshold
+                        request_move(desired_angle)
+                        last_vr_motor_update = now
                 
                 # Read target_angle, release lock, then act
                 with target_lock:
