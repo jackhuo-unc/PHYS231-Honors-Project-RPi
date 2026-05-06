@@ -45,6 +45,10 @@ MANUAL_STEP_DEG = 5.0
 UDP_LISTEN_PORT = 5005
 VR_YAW_DEADZONE_DEG = 2    # smaller yaw changes are ignored
 
+# Packet types
+PACKET_TYPE_ABSOLUTE = 0    # yaw is an absolute target angle
+PACKET_TYPE_VELOCITY = 1    # yaw is a velocity (deg/sec)
+
 # --- Setup ---
 GPIO.setwarnings(False)
 GPIO.setmode(GPIO.BCM)
@@ -112,42 +116,38 @@ def request_move(new_target_angle):
 
 # --- VR UDP listener thread ---                       # NEW SECTION
 # Stores latest yaw/pitch received from the Quest
-vr_state = {"yaw": 0.0, "pitch": 0.0, "last_update": 0.0}
+vr_state = {
+    "type": PACKET_TYPE_ABSOLUTE,
+    "yaw": 0.0,
+    "pitch": 0.0,
+    "last_update": 0.0
+}
 vr_state_lock = threading.Lock()
 
 
 def udp_listener():
     """
-    Listens for UDP packets containing two floats: yaw, pitch (in degrees).
-    Packet format: 8 bytes = 2 little-endian float32 values.
+    Packet format: [type:1 byte][padding:3 bytes][yaw:float32][pitch:float32]
+    type 0 = absolute angle, type 1 = velocity (deg/sec)
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("0.0.0.0", UDP_LISTEN_PORT))
     sock.settimeout(0.5)
     print(f"UDP listener bound to port {UDP_LISTEN_PORT}")
-    
-    packet_count = 0
-    last_report = time.monotonic()
 
     while not shutdown.is_set():
         try:
             data, addr = sock.recvfrom(64)
 #             print(f"UDP packet from {addr}: {len(data)} bytes")
-            if len(data) >= 8:
-                yaw, pitch = struct.unpack("<ff", data[:8])
+            if len(data) >= 12:
+                packet_type = data[0]
+                yaw, pitch = struct.unpack("<ff", data[4:12])
 #                 print(f"UDP recv: yaw={yaw:+.1f} pitch={pitch:+.1f}")
                 with vr_state_lock:
+                    vr_state["type"] = packet_type
                     vr_state["yaw"]   = yaw
                     vr_state["pitch"] = pitch
                     vr_state["last_update"] = time.monotonic()
-#                 packet_count += 1
-#                     
-#             now = time.monotonic()
-#             if now - last_report >= 1.0:
-#                 if packet_count > 0:
-#                     print(f"UDP: {packet_count} pkts/sec, latest yaw={yaw:+.1f}")
-#                 packet_count = 0
-#                 last_report = now
                 
         except socket.timeout:
             continue
@@ -243,33 +243,46 @@ try:
 
         elif mode == MODE_VR:
             with vr_state_lock:
+                vr_type = vr_state["type"]
                 vr_yaw = vr_state["yaw"]
                 vr_age = now - vr_state["last_update"]
 
             if vr_age < 1.0:  # only act on fresh data
-                if vr_yaw_zero is None:
-                    vr_yaw_zero = vr_yaw  # capture initial yaw as the "zero" reference
-                    vr_yaw_filtered = vr_yaw
+                if vr_type == PACKET_TYPE_VELOCITY:
+                    # Joystick mode: yaw is in deg/sec
+                    # Update target based on stick deflection and elapsed time
+                    velocity_deg_per_sec = vr_yaw
+                    if abs(velocity_deg_per_sec) > 1.0:  # small deadzone for stick
+                        delta = - velocity_deg_per_sec * dt
+                        with target_lock:
+                            next_tgt = target_angle + delta
+                        next_tgt = max(STEPPER_MIN_DEG, min(STEPPER_MAX_DEG, next_tgt))
+                        request_move(next_tgt)
+                else:
+                    # Absolute mode (head tracking)
+                    if vr_yaw_zero is None:
+                        vr_yaw_zero = vr_yaw  # capture initial yaw as the "zero" reference
+                        vr_yaw_filtered = vr_yaw
+                        
+                    # Low-pass filter the yaw to smooth out jitter
+                    vr_yaw_filtered = (VR_FILTER_ALPHA * vr_yaw + (1 - VR_FILTER_ALPHA) * vr_yaw_filtered)
                     
-                # Low-pass filter the yaw to smooth out jitter
-                vr_yaw_filtered = (VR_FILTER_ALPHA * vr_yaw + (1 - VR_FILTER_ALPHA) * vr_yaw_filtered)
-                
-                desired_angle = -(vr_yaw_filtered - vr_yaw_zero)  # negate if direction is flipped
-                desired_angle = max(STEPPER_MIN_DEG, min(STEPPER_MAX_DEG, desired_angle))
-                
-                if now - last_vr_motor_update >= VR_UPDATE_INTERVAL:
-                    with target_lock:
-                        current_target = target_angle
-                    if abs(desired_angle - current_target) > 0.2:  # tiny threshold
-                        request_move(desired_angle)
-                        last_vr_motor_update = now
-                
-                # Read target_angle, release lock, then act
-                with target_lock:
-                    current_target = target_angle
-                
-                if abs(desired_angle - current_target) > VR_YAW_DEADZONE_DEG:
-                    request_move(desired_angle)
+                    desired_angle = -(vr_yaw_filtered - vr_yaw_zero)  # negate if direction is flipped
+                    desired_angle = max(STEPPER_MIN_DEG, min(STEPPER_MAX_DEG, desired_angle))
+                    
+                    if now - last_vr_motor_update >= VR_UPDATE_INTERVAL:
+                        with target_lock:
+                            current_target = target_angle
+                        if abs(desired_angle - current_target) > 0.2:  # tiny threshold
+                            request_move(desired_angle)
+                            last_vr_motor_update = now
+#                 
+#                     # Read target_angle, release lock, then act
+#                     with target_lock:
+#                         current_target = target_angle
+#                     
+#                     if abs(desired_angle - current_target) > VR_YAW_DEADZONE_DEG:
+#                         request_move(desired_angle)
 
         else:
             prev_error = error_x if error_x is not None else 0.0
