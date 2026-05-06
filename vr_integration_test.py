@@ -5,9 +5,11 @@ import numpy as np
 import RPi.GPIO as GPIO
 import time
 import threading
-import socket           # NEW
-import struct           # NEW
+import socket
+import struct
 from picamera2 import Picamera2
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
 
 # --- Camera / detection ---
 FRAME_W, FRAME_H = 640, 480
@@ -62,6 +64,14 @@ current_angle = STEPPER_START
 target_lock = threading.Lock()
 shutdown    = threading.Event()
 new_target  = threading.Event()
+
+# --- MJPEG streaming ---
+HTTP_PORT = 8080
+JPEG_QUALITY = 70	#50-90. Lower = smaller packets, faster
+
+# shared latest frame for streaming
+latest_jpeg = None
+latest_jpeg_lock = threading.Lock()
 
 
 def stepper_worker():
@@ -156,12 +166,60 @@ def udp_listener():
 
     sock.close()
 
+class MJPEGHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/stream":
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        boundary = "frameboundary"
+        self.send_response(200)
+        self.send_header("Content-Type",
+                         f"multipart/x-mixed-replace; boundary={boundary}")
+        self.send_header("Cache-Control", "no-cache, private")
+        self.send_header("Pragma", "no-cache")
+        self.end_headers()
+
+        try:
+            while not shutdown.is_set():
+                with latest_jpeg_lock:
+                    frame = latest_jpeg
+                if frame is None:
+                    time.sleep(0.05)
+                    continue
+
+                self.wfile.write(f"--{boundary}\r\n".encode())
+                self.wfile.write(b"Content-Type: image/jpeg\r\n")
+                self.wfile.write(f"Content-Length: {len(frame)}\r\n\r\n".encode())
+                self.wfile.write(frame)
+                self.wfile.write(b"\r\n")
+                time.sleep(0.033)   # cap at ~30 fps
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # client disconnected, normal
+
+    def log_message(self, *args):
+        pass  # silence default per-request logging
+
+
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def http_server_thread():
+    server = ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), MJPEGHandler)
+    print(f"HTTP MJPEG server on :{HTTP_PORT}/stream")
+    while not shutdown.is_set():
+        server.handle_request()
 
 # Launch threads
 worker = threading.Thread(target=stepper_worker, daemon=True)
 worker.start()
 udp_thread = threading.Thread(target=udp_listener, daemon=True)
 udp_thread.start()
+http_thread = threading.Thread(target=http_server_thread, daemon=True)
+http_thread.start()
 
 # --- Camera ---
 picam2 = Picamera2()
@@ -306,6 +364,12 @@ try:
             link_color = (0, 255, 0) if vr_age < 1.0 else (0, 0, 255)
             cv2.putText(bgr, link_status, (10, 90),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, link_color, 2)
+            
+        #encode for streaming
+        ok, jpeg_buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+        if ok:
+            with latest_jpeg_lock:
+                latest_jpeg = jpeg_buf.tobytes()
 
         cv2.imshow("Tracker", bgr)
 
